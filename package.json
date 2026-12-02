@@ -1,0 +1,11 @@
+{
+  "name": "peregovornaya",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node server.mjs",
+    "admin": "node server.mjs admin",
+    "build": "node build.mjs"
+  }
+}
