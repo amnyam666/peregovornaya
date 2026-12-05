@@ -3,44 +3,74 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import pg from 'pg';
 import { fail, handleApi, json, readJson, value } from './app/api.mjs';
 import { staticPath, staticResponse } from './app/static.mjs';
+
+// Приводим BIGINT (OID 20) и NUMERIC (OID 1700) из строк к числам JS
+pg.types.setTypeParser(20, (val) => Number(val));
+pg.types.setTypeParser(1700, (val) => Number(val));
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const data = process.env.CATALOG_DATA || join(root, 'data');
 const uploads = join(data, 'uploads');
 await mkdir(uploads, { recursive: true });
-const db = new DatabaseSync(join(data, 'catalog.sqlite'));
-db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
-const schema = await readFile(join(root, 'drizzle', '0000_catalog.sql'), 'utf8');
-db.exec('BEGIN IMMEDIATE');
-try {
-  if (db.prepare('PRAGMA user_version').get().user_version === 0) {
-    db.exec(schema);
-    db.exec('PRAGMA user_version=1');
+
+const connectionString = process.env.DATABASE_URL || 'postgres://postgres:postgres@127.0.1.49:5432/peregovornaya';
+const pool = new pg.Pool({ connectionString });
+
+const toPg = (query) => {
+  let i = 0;
+  return query.replace(/\?/g, () => `$${++i}`);
+};
+
+const sql = {
+  async get(query, ...values) {
+    const res = await pool.query(toPg(query), values);
+    return res.rows[0];
+  },
+  async all(query, ...values) {
+    const res = await pool.query(toPg(query), values);
+    return res.rows;
+  },
+  async run(query, ...values) {
+    const res = await pool.query(toPg(query), values);
+    return res.rowCount;
   }
-  db.exec('COMMIT');
+};
+
+// Применяем схему при запуске
+const schema = await readFile(join(root, 'drizzle', '0000_catalog.sql'), 'utf8');
+const client = await pool.connect();
+try {
+  await client.query('BEGIN');
+  for (const statement of schema.split('--> statement-breakpoint')) {
+    const cleaned = statement.trim();
+    if (cleaned) await client.query(cleaned);
+  }
+  await client.query('COMMIT');
 } catch (error) {
-  db.exec('ROLLBACK');
+  await client.query('ROLLBACK');
   throw error;
+} finally {
+  client.release();
 }
 
 if (process.argv[2] === 'admin') {
   const email = process.argv[3]?.trim().toLowerCase();
-  const user = email && db.prepare('SELECT id, name, role FROM users WHERE email=? AND password IS NOT NULL').get(email);
-  const admin = db.prepare("SELECT id FROM users WHERE role='admin'").get();
+  const user = email && await sql.get('SELECT id, name, role FROM users WHERE email=? AND password IS NOT NULL', email);
+  const admin = await sql.get("SELECT id FROM users WHERE role='admin'");
   if (!user || (admin && admin.id !== user.id)) {
     console.error(!user ? 'Сначала зарегистрируйте этот адрес на сайте.' : 'Администратор уже назначен.');
     process.exitCode = 1;
   } else {
-    db.prepare("UPDATE users SET role='admin' WHERE id=?").run(user.id);
+    await sql.run("UPDATE users SET role='admin' WHERE id=?", user.id);
     console.log(`Пользователь ${user.name} получил роль администратора.`);
   }
-  db.close();
+  await pool.end();
 } else {
   serve();
 }
@@ -69,7 +99,7 @@ async function passwordHash(password, salt) {
 async function handleLocalAuth(request, path, clientAddress) {
   const token = cookieToken(request);
   if (path === '/api/logout') {
-    if (token) db.prepare('DELETE FROM sessions WHERE digest=?').run(hash(token));
+    if (token) await sql.run('DELETE FROM sessions WHERE digest=?', hash(token));
     return json({ ok: true }, 200, { 'Set-Cookie': makeCookie(request, '', 0) });
   }
   const now = Date.now();
@@ -84,15 +114,17 @@ async function handleLocalAuth(request, path, clientAddress) {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'Укажите действительный адрес электронной почты.');
   const password = typeof fields.password === 'string' ? fields.password : '';
   if (password.length < 10 || password.length > 128) fail(400, 'Пароль должен содержать от 10 до 128 символов.');
-  let user = db.prepare('SELECT * FROM users WHERE email=? AND password IS NOT NULL').get(email);
+  let user = await sql.get('SELECT * FROM users WHERE email=? AND password IS NOT NULL', email);
   if (path === '/api/register') {
     const name = value(fields.name, 'Имя', 2, 60);
     const salt = randomBytes(16).toString('hex');
     const digest = await passwordHash(password, salt);
     const id = randomUUID();
-    const inserted = db.prepare(`INSERT INTO users (id, name, email, password) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`)
-      .run(id, name, email, `${salt}:${digest.toString('hex')}`);
-    if (!inserted.changes) fail(409, 'Такой аккаунт уже зарегистрирован.');
+    const inserted = await sql.run(
+      'INSERT INTO users (id, name, email, password) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING',
+      id, name, email, `${salt}:${digest.toString('hex')}`
+    );
+    if (!inserted) fail(409, 'Такой аккаунт уже зарегистрирован.');
     user = { id, name, email, role: 'user' };
   } else {
     const [salt, digest] = user?.password.split(':') ?? ['00000000000000000000000000000000', '0'.repeat(128)];
@@ -102,8 +134,8 @@ async function handleLocalAuth(request, path, clientAddress) {
     authAttempts.delete(clientAddress);
   }
   const next = randomBytes(32).toString('base64url');
-  db.prepare('DELETE FROM sessions WHERE expires<? OR digest=?').run(now, token ? hash(token) : '');
-  db.prepare('INSERT INTO sessions VALUES (?, ?, ?)').run(hash(next), user.id, now + sessionLifetime * 1000);
+  await sql.run('DELETE FROM sessions WHERE expires<? OR digest=?', now, token ? hash(token) : '');
+  await sql.run('INSERT INTO sessions (digest, user_id, expires) VALUES (?, ?, ?)', hash(next), user.id, now + sessionLifetime * 1000);
   return json({ user: publicUser(user) }, 200, { 'Set-Cookie': makeCookie(request, next, sessionLifetime) });
 }
 
@@ -126,11 +158,6 @@ function serve() {
     },
     delete: (id) => rm(join(uploads, id), { force: true })
   };
-  const sql = {
-    get: (query, ...values) => db.prepare(query).get(...values),
-    all: (query, ...values) => db.prepare(query).all(...values),
-    run: (query, ...values) => db.prepare(query).run(...values).changes
-  };
   const server = createServer(async (incoming, outgoing) => {
     try {
       const url = new URL(incoming.url, `http://${incoming.headers.host ?? 'localhost'}`);
@@ -141,10 +168,10 @@ function serve() {
         const request = new Request(url, { method, headers: incoming.headers, body, duplex: 'half' });
         response = await handleApi(request, { db: sql, media, auth: {
           mode: 'local',
-          viewer(request) {
+          async viewer(request) {
             const token = cookieToken(request);
-            const user = token && db.prepare(`SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id
-              WHERE s.digest=? AND s.expires>?`).get(hash(token), Date.now());
+            const user = token && await sql.get(`SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id
+              WHERE s.digest=? AND s.expires>?`, hash(token), Date.now());
             return user ? publicUser(user) : null;
           },
           action: (request, path) => handleLocalAuth(request, path, incoming.socket.remoteAddress)

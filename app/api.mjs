@@ -141,7 +141,7 @@ async function openThread(env, person, id) {
   return json(thread, 201);
 }
 
-const threadsQuery = `SELECT t.id, l.id AS listingId, l.title, CASE WHEN l.owner_id = ? THEN guest.name ELSE owner.name END AS otherName
+const threadsQuery = `SELECT t.id, l.id AS "listingId", l.title, CASE WHEN l.owner_id = ? THEN guest.name ELSE owner.name END AS "otherName"
   FROM threads t JOIN listings l ON l.id=t.listing_id JOIN users guest ON guest.id=t.guest_id
   JOIN users owner ON owner.id=l.owner_id WHERE (l.owner_id=? OR t.guest_id=?)`;
 
@@ -162,7 +162,7 @@ export async function handleApi(request, env) {
     const parts = path.split('/').slice(1);
     if (parts[0] === 'media' && parts.length === 2 && method === 'GET') {
       if (!/^[\da-f-]{36}$/.test(parts[1])) missing();
-      const parent = await env.db.get(`SELECT owner_id, status FROM listings, json_each(listings.photos) WHERE json_each.value=?`, parts[1]);
+      const parent = await env.db.get(`SELECT owner_id, status FROM listings WHERE photos::jsonb @> ?::jsonb`, JSON.stringify([parts[1]]));
       if (!parent || (parent.status !== 'published' && parent.owner_id !== viewer?.id && !staff(viewer))) missing();
       const file = await env.media.get(parts[1]);
       if (!file) missing();
