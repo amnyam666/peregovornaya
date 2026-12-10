@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <script>
+    try {
+      if (localStorage.getItem('theme') === 'dark' ||
+          (!localStorage.getItem('theme') && matchMedia('(prefers-color-scheme: dark)').matches)) {
+        document.documentElement.classList.add('dark');
+      }
+    } catch (e) {}
+  </script>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#4f46e5">
+  <meta name="description" content="Переговорные, кабинеты, коворкинги и лофты в Санкт-Петербурге. Выберите пространство и свяжитесь с владельцем.">
+  <title>Переговорная — аренда рабочих помещений</title>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/main.jsx"></script>
+</body>
+</html>
